@@ -185,16 +185,76 @@ _RECT_TMPL = r"""
   var f = document.querySelector('iframe');
   if (!f || !f.contentDocument) return '';
   var d = f.contentDocument, fr = f.getBoundingClientRect();
+  var view = d.defaultView || window;
+  // 只按尺寸过滤，不按位置过滤：位置随滚动变化，按位置过滤会让索引在滚动后指向别的元素
+  // （v1.9.1 的 Get-Rect 也是这么过滤的）。
   var els = [].slice.call(d.querySelectorAll('__SEL__')).filter(function(e){
     var r = e.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && r.left > -500 && r.top > -500;
+    return r.width > 0 && r.height > 0;
   });
   var e = els[__IDX__];
   if (!e) return '';
+  var vh = (d.documentElement && d.documentElement.clientHeight) || f.clientHeight || fr.height || 0;
+
+  // 底栏按钮（提交/下一题/上一题，以及自身为 fixed/sticky、或近层祖先为 fixed 的按钮）
+  // 不参与整页滚动：已经可见时就原地测量。否则这些按钮会把题目滚走，后续坐标全部偏移。
+  function inBar(el){
+    var n = el;
+    for (var i = 0; i < 4 && n && n.nodeType === 1; i++) {
+      try {
+        var cs = view.getComputedStyle(n);
+        if (cs && (cs.position === 'fixed' || (i === 0 && cs.position === 'sticky'))) return true;
+      } catch (x) {}
+      n = n.parentElement;
+    }
+    return false;
+  }
+  var txt = (e.textContent || '').replace(/\s+/g, '');
+  var bar = /^(提交|下一题|上一题)$/.test(txt) || inBar(e);
+
   var r = e.getBoundingClientRect();
+  var seen = r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= vh;
+  if (!(bar && seen)) {
+    // 先滚入可视，再重新取矩形；两步之间不能有第二次 CDP 往返，
+    // 否则列表重排后拿到的仍是滚动前的旧坐标。
+    try {
+      e.scrollIntoView({block: bar ? 'nearest' : '__BLOCK__', inline: 'nearest', behavior: 'instant'});
+    } catch (x) {
+      try { e.scrollIntoView({block: bar ? 'nearest' : '__BLOCK__'}); } catch (y) {}
+    }
+    r = e.getBoundingClientRect();
+  }
   return JSON.stringify({
     x: Math.round(fr.left + r.left), y: Math.round(fr.top + r.top),
     w: Math.round(r.width), h: Math.round(r.height), n: els.length
+  });
+})()
+"""
+
+# 左栏题目的 data-order 定位（v1.9.1 Go-ToQuestion 的做法）：页面里有隐藏重复项，
+# 按 .subject-item 索引取会漂移，data-order 是题目自己的编号（1-based）。
+_ORDER_RECT_TMPL = r"""
+(function(){
+  var f = document.querySelector('iframe');
+  if (!f || !f.contentDocument) return '';
+  var d = f.contentDocument, fr = f.getBoundingClientRect();
+  var list = d.querySelectorAll(".subject-item[data-order='__ORDER__']");
+  var e = null;
+  for (var i = 0; i < list.length; i++) {
+    var rr = list[i].getBoundingClientRect();
+    if (rr.width > 0 && rr.height > 0) { e = list[i]; break; }
+  }
+  if (!e) return '';
+  // 先滚入可视，再重新取矩形（两步在同一段 JS 内，避免坐标过期）
+  try {
+    e.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+  } catch (x) {
+    try { e.scrollIntoView({block: 'center'}); } catch (y) {}
+  }
+  var r = e.getBoundingClientRect();
+  return JSON.stringify({
+    x: Math.round(fr.left + r.left), y: Math.round(fr.top + r.top),
+    w: Math.round(r.width), h: Math.round(r.height), n: list.length
   });
 })()
 """
@@ -204,15 +264,47 @@ _LABEL_TMPL = r"""
   var f = document.querySelector('iframe');
   if (!f || !f.contentDocument) return '';
   var d = f.contentDocument, fr = f.getBoundingClientRect();
+  var view = d.defaultView || window;
+  // 只按尺寸过滤，不按位置过滤：位置随滚动变化，按位置过滤会让滚出视口的按钮
+  // 直接消失（v1.9.1 的 Wait-Label 仍是 left>-500，这里与 rect()/Get-Rect 口径统一）。
   var els = [].slice.call(d.querySelectorAll('button,.el-button,.rain-btn')).filter(function(e){
     var t = (e.textContent || '').replace(/\s+/g, '');
     if (t !== '__LABEL__') return false;
     var r = e.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && r.left > -500;
+    return r.width > 0 && r.height > 0;
   });
   var e = els[0];
   if (!e) return '';
+  var vh = (d.documentElement && d.documentElement.clientHeight) || f.clientHeight || fr.height || 0;
+
+  // 底栏按钮（提交/下一题/上一题，以及自身为 fixed/sticky、或近层祖先为 fixed 的按钮）
+  // 已经可见时原地测量，避免把题目滚走、后续坐标全部偏移。
+  function inBar(el){
+    var n = el;
+    for (var i = 0; i < 4 && n && n.nodeType === 1; i++) {
+      try {
+        var cs = view.getComputedStyle(n);
+        if (cs && (cs.position === 'fixed' || (i === 0 && cs.position === 'sticky'))) return true;
+      } catch (x) {}
+      n = n.parentElement;
+    }
+    return false;
+  }
+  var txt = (e.textContent || '').replace(/\s+/g, '');
+  var bar = /^(提交|下一题|上一题)$/.test(txt) || inBar(e);
+
   var r = e.getBoundingClientRect();
+  var seen = r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= vh;
+  if (!(bar && seen)) {
+    // 先滚入可视，再重新取矩形；两步之间不能有第二次 CDP 往返，
+    // 否则列表重排后拿到的仍是滚动前的旧坐标。
+    try {
+      e.scrollIntoView({block: bar ? 'nearest' : '__BLOCK__', inline: 'nearest', behavior: 'instant'});
+    } catch (x) {
+      try { e.scrollIntoView({block: bar ? 'nearest' : '__BLOCK__'}); } catch (y) {}
+    }
+    r = e.getBoundingClientRect();
+  }
   return JSON.stringify({
     x: Math.round(fr.left + r.left), y: Math.round(fr.top + r.top),
     w: Math.round(r.width), h: Math.round(r.height)
@@ -229,7 +321,10 @@ _CHECKED_TMPL = r"""
     var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
   });
   var e = els[__IDX__];
-  return e ? String(e.classList.contains('is-checked')) : 'none';
+  // 返回值必须与 human.select() 的比较（== 'True'）一致：JS 布尔转字符串得到的是小写 'true'，
+  // 直接返回会让「鼠标已选中」快路径永远不生效，checkbox 随后再按空格就被反选（design §1.4）。
+  if (!e) return 'none';
+  return e.classList.contains('is-checked') ? 'True' : 'False';
 })()
 """
 
@@ -281,6 +376,18 @@ ACTIVE_INDEX = r"""
 })()
 """
 
+ACTIVE_ORDER = r"""
+(function(){
+  var f = document.querySelector('iframe');
+  if (!f || !f.contentDocument) return '';
+  var it = f.contentDocument.querySelectorAll('.subject-item');
+  for (var k = 0; k < it.length; k++) {
+    if (it[k].classList.contains('active')) return it[k].getAttribute('data-order') || '';
+  }
+  return '';
+})()
+"""
+
 _MARK_TMPL = r"""
 (function(){
   var f = document.querySelector('iframe');
@@ -289,22 +396,6 @@ _MARK_TMPL = r"""
   if (!it) return '?';
   var s = it.querySelector('.icon-status');
   return s ? s.className : 'none';
-})()
-"""
-
-DONE_FLAG = r"""
-(function(){
-  var f = document.querySelector('iframe');
-  if (!f || !f.contentDocument) return 'more';
-  var d = f.contentDocument;
-  var it = [].slice.call(d.querySelectorAll('.subject-item'));
-  if (it.length) {
-    var m = it.filter(function(e){ return e.querySelector('.icon-status'); }).length;
-    if (m >= it.length) return 'done';
-  }
-  var mm = (d.body.innerText || '').replace(/\s+/g, ' ').match(/(\d+)\/(\d+) 题/);
-  if (mm && +mm[1] >= +mm[2]) return 'done';
-  return 'more';
 })()
 """
 
@@ -334,26 +425,19 @@ META = r"""
   var d = f.contentDocument;
   var t = (d.body.innerText || '').replace(/\s+/g, ' ');
   var qm = t.match(/\d+\.(判断题|单选题|多选题|填空题|简答题)/);
+  // 选项计数只按尺寸过滤，与 rect()/_RECT_TMPL 的索引口径完全一致。
+  // 若这里额外排除离屏副本，meta.n 会小于 rect() 可索引的元素数，
+  // exercise 侧 idx < n 的边界判断就会错位（选中错误选项或越界判失败）。
   var rs = [].slice.call(d.querySelectorAll('.el-radio.homeworkElRadio')).filter(function(e){
-    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.left > -500;
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
   });
   var bs = [].slice.call(d.querySelectorAll('.el-checkbox')).filter(function(e){
-    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.left > -500;
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
   });
   var it = [].slice.call(d.querySelectorAll('.subject-item'));
   var active = -1;
   for (var k = 0; k < it.length; k++) { if (it[k].classList.contains('active')) { active = k; break; } }
   return JSON.stringify({idx: active, kind: qm ? qm[1] : '?', n: rs.length, nb: bs.length});
-})()
-"""
-
-PROGRESS = r"""
-(function(){
-  var f = document.querySelector('iframe');
-  if (!f || !f.contentDocument) return '';
-  var d = f.contentDocument;
-  var m = (d.body.innerText || '').replace(/\s+/g, ' ').match(/(\d+)\/(\d+) 题/);
-  return m ? (m[1] + '/' + m[2]) : '';
 })()
 """
 
@@ -395,16 +479,79 @@ IFRAME_SRC = r"""
 
 # ---------------------------------------------------------------- helpers
 
-def rect(cdp, selector, index=0):
-    src = _RECT_TMPL.replace('__SEL__', selector).replace('__IDX__', str(index))
+# 选项矩形：block='center' 保证整个选项进入 iframe 视口，点击点才稳定。
+# 底栏按钮由模板内部强制 'nearest'（已在视口内则不滚动），不受此参数影响。
+RECT_BLOCK_DEFAULT = 'center'
+
+# 按钮矩形：非底栏按钮用 block='center'（与 v1.9.1 的 Wait-Label 一致）。
+# 用 'nearest' 会把按钮贴在 iframe 视口底边，正好被固定底栏盖住，点击就打到栏上；
+# 底栏按钮本身由模板内部固定用 'nearest'（已在视口内则完全不滚动）。
+LABEL_BLOCK_DEFAULT = 'center'
+
+
+def rect(cdp, selector, index=0, block=RECT_BLOCK_DEFAULT):
+    """测量 iframe 内元素（滚动到视口之后再读坐标）。
+
+    返回 {'x','y','w','h','n'}（x/y 为主文档坐标），取不到元素返回 None。
+    block 透传给 scrollIntoView（'center' 默认；'nearest'/'start'/'end' 可选）。
+    底栏按钮在模板内部固定用 'nearest'，不受 block 影响。
+    位置参数与旧签名 rect(cdp, selector, index) 完全兼容，调用方无需修改。
+    """
+    src = (_RECT_TMPL
+           .replace('__SEL__', selector)
+           .replace('__IDX__', str(index))
+           .replace('__BLOCK__', str(block)))
     raw = cdp.evaluate(src)
-    return json.loads(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def label_rect(cdp, label):
-    src = _LABEL_TMPL.replace('__LABEL__', label)
+    """测量 iframe 内文本为 ``label`` 的按钮（先滚入可视再读坐标）。
+
+    返回 {'x','y','w','h'}（x/y 为主文档坐标），取不到按钮返回 None。
+    签名保持不变：human.click_label / exercise 侧调用点无需修改。
+    """
+    src = (_LABEL_TMPL
+           .replace('__LABEL__', label)
+           .replace('__BLOCK__', LABEL_BLOCK_DEFAULT))
     raw = cdp.evaluate(src)
-    return json.loads(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def order_rect(cdp, order):
+    """按 data-order（1-based 题号）定位左栏题目并测量，滚动后再取坐标。
+
+    多份命中时取第一个宽高都 >0 的副本（页面里有隐藏重复项）；
+    取不到元素返回 None。
+    """
+    try:
+        order = int(order)
+    except (TypeError, ValueError):
+        return None
+    src = _ORDER_RECT_TMPL.replace('__ORDER__', str(order))
+    raw = cdp.evaluate(src)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def active_order(cdp):
+    """当前 active 题目的 data-order（字符串）；取不到返回 ''。"""
+    raw = cdp.evaluate(ACTIVE_ORDER)
+    return str(raw) if raw else ''
 
 
 def is_checked(cdp, selector, index):
@@ -459,11 +606,12 @@ def courses(cdp):
 _MARKERS = {
     'HOOK': 'hook', 'CTRL': 'ctrl', 'PICK_COURSES': 'pick', 'CLICK_MY_COURSES': 'tab',
     'DUMP_UNITS': 'units', 'DUMP_HOMEWORK': 'homework', 'RISK': 'risk',
-    'ACTIVE_INDEX': 'active', 'DONE_FLAG': 'done', 'QUESTION_TEXT': 'question',
-    'META': 'meta', 'PROGRESS': 'progress', 'IFRAME_RECT': 'iframe',
+    'ACTIVE_INDEX': 'active', 'QUESTION_TEXT': 'question',
+    'META': 'meta', 'IFRAME_RECT': 'iframe',
     'LEFT_QUESTIONS': 'left', 'DISPLAY_NAME': 'display',
     'IFRAME_SRC': 'src', '_RECT_TMPL': 'rect', '_LABEL_TMPL': 'label',
     '_CHECKED_TMPL': 'checked', '_FOCUS_TMPL': 'focus', '_MARK_TMPL': 'mark',
+    '_ORDER_RECT_TMPL': 'order', 'ACTIVE_ORDER': 'aorder',
 }
 
 for _name, _tag in _MARKERS.items():

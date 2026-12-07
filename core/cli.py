@@ -85,7 +85,8 @@ def cmd_walk(args):
         if not units:
             summary.append('%s: 结构失败' % course['name'])
             continue
-        Walker(session, cfg, paths, log, restorer, homework_on).run(units, course['cid'], args.port)
+        Walker(session, cfg, paths, log, restorer, homework_on,
+               course_name=course['name']).run(units, course['cid'], args.port)
         summary.append('%s: %s 单元' % (course['name'], units.get('total')))
 
     log('')
