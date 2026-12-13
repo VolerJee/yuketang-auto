@@ -25,6 +25,15 @@ from human import CHECKBOX, RADIO, Pointer
 TRUE_WORDS = ('对', 'T', 'A', 'Y', 'TRUE')
 FALSE_WORDS = ('错', 'F', 'B', 'N', 'FALSE')
 
+
+def normalize_multi_answer(answer):
+    """多选题答案归一化：去掉空格/逗号/顿号/斜杠等，转大写后按字母排序去重。
+
+    例："b,a" → "AB"；"A、B" → "AB"；"AB " → "AB"。非 A-H 字符一律丢弃。
+    """
+    text = '' if answer is None else str(answer)
+    return ''.join(sorted({ch for ch in text.upper() if 'A' <= ch <= 'H'}))
+
 KIND_JUDGE = '判断题'
 KIND_SINGLE = '单选题'
 KIND_MULTI = '多选题'
@@ -405,6 +414,9 @@ class Exercise:
                     return self.pointer.select(self.cdp, RADIO, idx)
             return False
 
+        # 多选：先归一化（"b,a" / "A、B" / "AB " 都变 "AB"），再按字母取选项下标；
+        # 判断题/单选题不动（走上面的分支，仍用 .strip().upper() 后的原值）。
+        answer = normalize_multi_answer(answer)
         letters = sorted(set(ord(ch) - 65 for ch in (answer or '') if 'A' <= ch <= 'H'))
         if not letters or max(letters) >= n_box:
             return False
