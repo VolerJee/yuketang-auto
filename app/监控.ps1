@@ -1,4 +1,6 @@
-﻿# monitor window: status, steps, log, progress
+﻿# Yuketang walker monitor - progress display for the running job.
+# Layout: greeting, live status, what to do, recent steps, log body, warning, progress bar.
+# Comments are English on purpose: keeps the file parseable regardless of code page.
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -112,7 +114,7 @@ $lblWarn.ForeColor = [System.Drawing.Color]::FromArgb(255, 150, 70)
   }
 $form.Controls.Add($lblWarn)
 
-# {0} = user name
+# Subtitle picked once per launch so it does not flicker. {0} = user name.
 $script:dow = (Get-Date).DayOfWeek.ToString()
 $h0 = (Get-Date).Hour
 $script:subPool = @(
@@ -186,7 +188,8 @@ function Refresh-View {
   $lblGreetSub.Text = "$($weekMap[(Get-Date).DayOfWeek.ToString()])  ·  $subLine"
 
   $runLines = @()
-  # ignore run-all.log from a finished run
+  # Only trust run-all.log while the one-click flow is actually writing it; otherwise
+  # the panel would show lines from a run that already ended.
   $runFresh = $false
   if (Test-Path $RunLog) { $runFresh = ((Get-Date) - (Get-Item $RunLog).LastWriteTime).TotalSeconds -lt 180 }
   if ($runFresh) {
@@ -243,7 +246,8 @@ function Refresh-View {
 
   $doneIds = @()
   if (Test-Path $DoneFile) {
-    # @() must wrap the whole pipeline or -contains breaks
+    # Double parentheses matter: piping straight into @() leaves the parsed array nested
+    # as a single element, so every -contains check silently returns false.
     try { $doneIds = @((Get-Content $DoneFile -Raw -Encoding UTF8 | ConvertFrom-Json)) } catch { $doneIds = @() }
   }
   $uf = Get-ChildItem (Join-Path $Root 'data') -Filter 'ykt_units_*.json' -ErrorAction SilentlyContinue |
@@ -253,8 +257,9 @@ function Refresh-View {
     try { $items = @((Get-Content $uf.FullName -Raw -Encoding UTF8 | ConvertFrom-Json).list) } catch { $items = @() }
   }
   $total = $items.Count
-    # chapter rollup
-        # chap / sec / leaf
+    # Chapter/section rollup: easier to read than a bare unit count.
+        # The site's own hierarchy: chap is the module ("AI基础篇"), sec is the chapter
+    # ("第1章 人工智能概览") and each leaf is a numbered section ("1.8 ...").
     $chapNames = @($items | ForEach-Object { if ($_.sec) { $_.sec } else { $_.chap } } | Where-Object { $_ } | Select-Object -Unique)
     $chapTotal = $chapNames.Count
     $chapDone = 0
@@ -269,14 +274,14 @@ function Refresh-View {
       }
       if ($allDone) { $chapDone++ }
     }
-    # current section
+    # Where we are right now: the first section that is not finished yet.
     $curText = ""
     if ($total -gt 0) {
       foreach ($it in $items) {
         $iDone = $false
         if ($null -ne $it.prog) { try { if ([double]$it.prog -ge 0.999) { $iDone = $true } } catch { } }
         if (-not $iDone -and ($doneIds -contains $it.id)) { $iDone = $true }
-          if ($it.type -eq 8 -or $it.type -eq 5) { continue }
+          if ($it.type -eq 8 -or $it.type -eq 5) { continue }   # skipped by the walker
         if ($iDone) { continue }
         $mNr = [regex]::Match([string]$it.name, '^\s*(\d+)\.(\d+)')
         if ($mNr.Success) { $curText = ("当前 第{0}章第{1}节" -f $mNr.Groups[1].Value, $mNr.Groups[2].Value) }
@@ -298,11 +303,12 @@ function Refresh-View {
   }
 
   if ($total -gt 0) {
-    # drive the bar by units, not percent
+    # Drive the bar by unit count, not by whole percent: a 126-unit course would
+    # otherwise sit on the same pixel for two or three videos.
     $bar.Maximum = $total
     $bar.Value = [Math]::Min($n, $total)
     $pct = [int](100 * $n / $total)
-  $hwLine = " · 已答 0 题 · 正确率 -"
+  $hwLine = " · 已答 0 题 · 正确率 —"
   $statsF = Join-Path $Root 'data\hw_stats.json'
   if (Test-Path $statsF) {
     try {
