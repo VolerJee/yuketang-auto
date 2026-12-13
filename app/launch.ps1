@@ -86,49 +86,39 @@ function Test-Cdp {
 Write-Host ""
 Write-Host "============ 雨课堂自动刷课 ============"
 Write-Host "  等待确认使用须知…"
-Add-Type -AssemblyName System.Windows.Forms | Out-Null
-Add-Type -AssemblyName System.Drawing | Out-Null
-$notice = (@(
-  '使用须知',
-  '',
-  '继续使用即代表你已知晓并接受：',
-  '',
-  '1. 本工具会代替你完成课程学习，平台会记录学习行为，',
-  '   学校可能据此认定异常，后果由使用者自行承担。',
-  '',
-  '2. AI 答题不保证正确，可能影响作业成绩。',
-  '',
-  '3. 考试不会自动作答，需要你本人完成。',
-  '',
-  '是否继续？'
-) -join "`r`n")
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$owner.ShowInTaskbar = $true
-$owner.FormBorderStyle = 'FixedToolWindow'
-$owner.Text = '雨课堂自动刷课 - 使用须知'
-$owner.Size = New-Object System.Drawing.Size(1, 1)
-$owner.StartPosition = 'CenterScreen'
-$owner.Show()
-$owner.Activate()
-try {
-  $ans = [System.Windows.Forms.MessageBox]::Show(
-    $owner, $notice, '雨课堂自动刷课 - 使用须知',
-    [System.Windows.Forms.MessageBoxButtons]::OKCancel,
-    [System.Windows.Forms.MessageBoxIcon]::Warning,
-    [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
-} catch {
-  $owner.Close()
-  Write-Host "  无法显示确认窗口，已中止"
-  exit 1
+# 用一个可见的控制台窗口确认：主流程是隐藏窗口，WinForms 对话框在那里弹不出来。
+# 同时加超时保护——窗口万一没显示出来（远程桌面/多桌面/杀软拦截），也不能让整个工具永远挂着。
+$notice = Join-Path $PSScriptRoot 'notice.ps1'
+if (Test-Path $notice) {
+  $np = $null
+  try {
+    $np = Start-Process -FilePath 'powershell' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $notice) -WindowStyle Normal -PassThru
+  } catch {
+    Write-Host ("  确认窗口打不开：{0}" -f $_.Exception.Message)
+  }
+  if ($np) {
+    $confirmed = $false
+    for ($w = 0; $w -lt 90; $w++) {          # 最多等 45 秒
+      Start-Sleep -Milliseconds 500
+      if ($np.HasExited) {
+        if ($np.ExitCode -eq 0) { $confirmed = $true }
+        break
+      }
+    }
+    if (-not $np.HasExited) {
+      Write-Host "  确认窗口 45 秒内没有响应，自动继续（可在 README 查看使用须知）"
+      try { Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue } catch { }
+    } elseif (-not $confirmed) {
+      Write-Host "  已取消，程序退出"
+      Start-Sleep -Seconds 2
+      exit 1
+    }
+  } else {
+    Write-Host "  无法显示确认窗口，自动继续（可在 README 查看使用须知）"
+  }
+} else {
+  Write-Host "  缺少 notice.ps1，跳过确认"
 }
-$owner.Close()
-if ($ans -ne [System.Windows.Forms.DialogResult]::OK) {
-  Write-Host "  已取消，程序退出"
-  Start-Sleep -Seconds 2
-  exit 1
-}
-
 # ---------- python ----------
 $py = Resolve-Python $Root
 if (-not $py) { $py = Install-Python $Root }
@@ -146,30 +136,48 @@ $browserPid = 0
 if (Test-Cdp) {
   Write-Host "      浏览器已经在运行，直接用"
 } else {
-  $proc = Start-Process -FilePath $browser.Path -ArgumentList @(
-    "--user-data-dir=$ProfileDir",
-    "--remote-debugging-port=$Port",
-    "--mute-audio",
-    "--window-size=1280,800",
-    "--disable-background-timer-throttling",
-    "--disable-backgrounding-occluded-windows",
-    "--disable-renderer-backgrounding",
-    "--autoplay-policy=no-user-gesture-required",
-    "--no-first-run", "--no-default-browser-check",
-    "https://www.yuketang.cn/v2/web/index"
-  ) -PassThru
-  if ($proc) { $browserPid = $proc.Id }
+  # 上一次崩溃可能留下占着 profile 的 chrome，先清掉
+  Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.Contains($ProfileDir) } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Milliseconds 1200
+
   $ok = $false
-  for ($i = 0; $i -lt 40; $i++) {
-    Start-Sleep -Milliseconds 800
-    if (Test-Cdp) { $ok = $true; break }
+  for ($attempt = 1; $attempt -le 3 -and -not $ok; $attempt++) {
+    if ($attempt -gt 1) {
+      Write-Host ("      第 {0} 次重试打开浏览器…" -f $attempt)
+      Start-Sleep -Seconds 2
+    }
+    try {
+      $proc = Start-Process -FilePath $browser.Path -ArgumentList @(
+        "--user-data-dir=$ProfileDir",
+        "--remote-debugging-port=$Port",
+        "--mute-audio",
+        "--window-size=1280,800",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--autoplay-policy=no-user-gesture-required",
+        "--no-first-run", "--no-default-browser-check",
+        "https://www.yuketang.cn/v2/web/index"
+      ) -PassThru -ErrorAction Stop
+      if ($proc) { $browserPid = $proc.Id }
+    } catch {
+      Write-Host ("      启动失败：{0}" -f $_.Exception.Message)
+    }
+    for ($i = 0; $i -lt 15; $i++) {
+      Start-Sleep -Milliseconds 800
+      if (Test-Cdp) { $ok = $true; break }
+    }
   }
+
   if (-not $ok) {
-    Write-Host "      浏览器打不开，可能被杀毒软件拦了"
-    Read-Host "按回车退出"
+    Write-Host "      浏览器打不开（已重试 3 次）"
+    # 隐藏窗口里没人能按回车，所以不阻塞；弹一个可见窗口告知原因
+    $msg = "浏览器打不开。可能原因：profile 被占用、杀毒拦截、Chrome 版本不兼容。可以先手动打开 Chrome，再重新双击一键启动。"
+    Start-Process powershell -ArgumentList @('-NoProfile', '-NoExit', '-Command', "Write-Host '$msg' -ForegroundColor Red") -WindowStyle Normal
     exit 1
   }
-  Write-Host ("      已打开（{0}）" -f $browser.Name)
 }
 
 # ---------- monitor ----------
