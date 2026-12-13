@@ -106,3 +106,23 @@ class Config:
     def homework_enabled(self):
         hw = self.raw.get('homework') or {}
         return bool(hw.get('enabled', True))
+
+    def _homework_int(self, key, default):
+        hw = self.raw.get('homework')
+        if not isinstance(hw, dict):
+            return default
+        try:
+            return int(hw.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    @property
+    def homework_min_delay(self):
+        """作业题间最短等待秒数（config.homework.minDelay，缺省 30）。"""
+        return self._homework_int('minDelay', 30)
+
+    @property
+    def homework_max_delay(self):
+        """作业题间最长等待秒数（config.homework.maxDelay，缺省 110）。"""
+        return self._homework_int('maxDelay', 110)
+

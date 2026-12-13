@@ -9,9 +9,9 @@ foreach ($d in @('logs', 'data')) {
 }
 $RunLog = Join-Path $Root 'logs\run-all.log'
 
-# closing the monitor does not stop the job, kill leftovers
-$stale = 'hidden-run\.ps1|launch\.ps1|监控\.ps1|core\\cli\.py'
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+# closing the monitor does not stop the job, kill leftovers (powershell + python core\cli.py)
+$stale = 'hidden-run\.ps1|launch\.ps1|监控\.ps1|core[\\/]cli\.py'
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $stale } |
   ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 900

@@ -6,7 +6,9 @@ Add-Type -AssemblyName System.Drawing
 $Root     = Split-Path $PSScriptRoot -Parent
 foreach ($d in @('logs', 'data')) { $f = Join-Path $Root $d; if (-not (Test-Path $f)) { New-Item -ItemType Directory -Force -Path $f | Out-Null } }
 $RunLog   = Join-Path $Root "logs\run-all.log"
-$LogFile  = Join-Path $Root "logs\ykt_walk.log"
+# Python 版把主日志写在 logs\ykt_all.log（以前这里看的是根目录，所以监控里一直没有内容）
+$LogFile  = Join-Path $Root "logs\ykt_all.log"
+$LogsDir  = Join-Path $Root "logs"
 $DoneFile = Join-Path $Root "data\ykt_walk_done.json"
 $StatusF  = Join-Path $Root "data\status.txt"
 $UserF    = Join-Path $Root "data\user.txt"
@@ -165,6 +167,13 @@ $script:subText = $script:subPool | Get-Random
 function Refresh-View {
   $name = ''
   if (Test-Path $UserF) { try { $name = (Get-Content $UserF -Raw -Encoding UTF8).Trim() } catch { } }
+  # 运行阶段只认 Python 写的 data\status.txt；超过 180 秒没更新就算上一轮留下的旧状态
+  $stText = ''
+  $stFresh = $false
+  if (Test-Path $StatusF) {
+    $stFresh = ((Get-Date) - (Get-Item $StatusF).LastWriteTime).TotalSeconds -lt 180
+    try { $stText = (Get-Content $StatusF -Raw -Encoding UTF8).Trim() } catch { }
+  }
   $h = (Get-Date).Hour
   if ($h -lt 5) { $greet = '夜深了' }
   elseif ($h -lt 9) { $greet = '早上好' }
@@ -197,8 +206,14 @@ function Refresh-View {
   elseif ($joined -match '开始全自动') { $action = "» 准备中，马上自动开始" }
   elseif ($joined -match '等你扫码登录') { $action = "» 请在弹出的浏览器里扫码登录" }
   elseif ($joined -match '打开监控窗口') { $action = "» 马上就好…" }
-  else { $action = "» 正在启动，请稍等…" }
-    if (-not $runFresh) { $action = "» 正在答题，全自动进行中" }
+  elseif ($joined) { $action = "» 正在启动，请稍等…" }
+  else {
+    # 没有（新鲜的）run-all.log：Python 版不写它，改用 status.txt / user.txt 判断阶段，
+    # 不再一律显示「正在答题」
+    if ($stFresh -and $stText) { $action = "» 运行中：$stText" }
+    elseif ($name) { $action = "» 已结束（上次登录：$name）" }
+    else { $action = "» 等待登录：请在弹出的浏览器里扫码" }
+  }
   $lblAction.Text = $action
 
   $detail = @()
@@ -210,8 +225,11 @@ function Refresh-View {
   $lblStep.Text = ($detail -join "`r`n")
 
   $st = "准备工作…"
-  if (Test-Path $StatusF) { try { $st = (Get-Content $StatusF -Raw -Encoding UTF8).Trim() } catch { } }
-  if (-not $st) { $st = "准备工作…" }
+  if ($stText) { $st = $stText }
+  if (-not $stFresh) {
+    # 没有新鲜的运行状态：别把上一轮的「正在看视频」一直挂在界面上
+    if ($name) { $st = "已结束（上次登录：$name）" } else { $st = "等待登录" }
+  }
   $lblStatus.Text = $st
 
   if ($st -match '正在看视频') {
@@ -226,8 +244,9 @@ function Refresh-View {
   }
 
   $body = ""
-  $newest = @('ykt_walk.log', 'homework.log', 'exercise.log') | ForEach-Object {
-    $f = Join-Path $Root $_
+  # Python 版日志都在 $Root\logs\：主日志 ykt_all.log，另有 homework.log / exercise.log
+  $newest = @('ykt_all.log', 'ykt_walk.log', 'homework.log', 'exercise.log') | ForEach-Object {
+    $f = Join-Path $LogsDir $_
     if (Test-Path $f) { [pscustomobject]@{ path = $f; t = (Get-Item $f).LastWriteTime } }
   } | Sort-Object t -Descending | Select-Object -First 1
   if ($newest) { $LogFile = $newest.path }

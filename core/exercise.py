@@ -48,7 +48,29 @@ _MARKS_TMPL = r"""
   var f = document.querySelector('iframe');
   if (!f || !f.contentDocument) return '';
   var d = f.contentDocument;
-  var it = [].slice.call(d.querySelectorAll('.subject-item'));
+  // 只算可见项（width/height>0），再按 data-order 去重：真机上混着一个没有 data-order
+  // 的幻影项（2026-12-13：5 题全判分被算成 5/6），它不计数；重复 data-order 只算一次。
+  // 整页都没有 data-order 时回退「可见项计数」口径（老页面兼容）。
+  var all = [].slice.call(d.querySelectorAll('.subject-item')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  });
+  if (!all.length) return '';
+  var hasOrder = false;
+  for (var k = 0; k < all.length; k++) {
+    if (all[k].getAttribute('data-order')) { hasOrder = true; break; }
+  }
+  var it = all;
+  if (hasOrder) {
+    var seen = {}, uniq = [];
+    for (var i = 0; i < all.length; i++) {
+      var o = all[i].getAttribute('data-order');
+      if (!o) continue;              // 没有 data-order 的幻影项不计入题数
+      if (seen[o]) continue;         // 同一个 data-order 只算一题
+      seen[o] = 1;
+      uniq.push(all[i]);
+    }
+    it = uniq;
+  }
   if (!it.length) return '';
   var marked = it.filter(function(e){ return e.querySelector('.icon-status'); }).length;
   return JSON.stringify({total: it.length, marked: marked});
@@ -105,6 +127,20 @@ _CLIP_TMPL = r"""
 SHOT_SCALE = 2          # 最大放大倍数；自适应时会往下调（见 _question_clip）
 SHOT_MAX_W = 900        # 目标输出宽高：scale = min(SHOT_SCALE, 900/w, 460/h)，下限 1.0
 SHOT_MAX_H = 460
+
+# 作业页就绪重试（v1.9.1 v1.8.7「等待作业页就绪」）：真机上进入作业页后 iframe 里的题单
+# 要过几秒才出来，提前读题号会读到空页面、白耗一次重试额度（2026-12-13 真机日志）。
+_READY_TMPL = r"""
+(function(){
+  var f = document.querySelector('iframe');
+  if (!f || !f.contentDocument) return '0';
+  var d = f.contentDocument;
+  return String(d.querySelectorAll('.subject-item').length);
+})()
+"""
+
+WAIT_READY_TRIES = 12            # 最多轮询 12 次
+WAIT_READY_INTERVAL_MS = 1500    # 每 1.5 秒一次，12 次约 18 秒
 
 # 填空题（v1.9.1 Fill-Blanks，ykt-exercise.ps1:490-521）：
 # 只取可见的 input.blank-item-dynamic；值用 base64 传入，页面内还原，避免中文/引号编码问题。
@@ -224,32 +260,67 @@ class Exercise:
         return None
 
     def _submit(self):
+        """提交当前题。True=已提交（翻页或已出判分标记）；False=两轮都没生效。
+
+        #10：第一轮点完「下一题」后先看结果——题号变了或当前题已经有 success/danger
+        判分标记就算提交成功，绝不再点第二次「下一题」（否则会白白多跳一题）。
+        只有两轮确实都没翻页才走兜底提交，总「下一题」点击次数最多 2 次。
+        """
         self._restore()
         before = str(self.cdp.evaluate(dom.ACTIVE_INDEX))
+        next_clicked = 0
 
-        for attempt in (1, 2):
-            btn = self._wait_label('下一题', 3000)
-            if btn:
-                self.log('      [submit] 下一题=%d,%d' % (btn['x'], btn['y']))
-                self.pointer.click(btn)
-            confirm = self._wait_label('帮我提交', 5000)
-            if confirm:
-                self.log('      [submit] 帮我提交=%d,%d' % (confirm['x'], confirm['y']))
-                self.pointer.click(confirm)
-                break
-            self.log('      [submit] 对话框第 %d 次没出现，重试' % attempt)
-            time.sleep(0.8)
+        def active_index():
+            try:
+                return str(self.cdp.evaluate(dom.ACTIVE_INDEX))
+            except Exception:
+                return before
 
-        time.sleep(2)
-        after = before
-        for _ in range(16):
-            time.sleep(0.5)
-            after = str(self.cdp.evaluate(dom.ACTIVE_INDEX))
-            if after != before:
-                break
-        if after != before:
+        def graded_now():
+            """当前题是否已有 success/danger 标记（提交成功但页面没翻页时用它兜底）。
+
+            优先按 data-order 读（隐藏副本存在时索引会漂移），拿不到题号才退回索引。
+            """
+            order = ''
+            try:
+                order = str(dom.active_order(self.cdp) or '')
+            except Exception:
+                order = ''
+            if order:
+                mark = dom.mark_state_order(self.cdp, order)
+            else:
+                try:
+                    idx = int(active_index())
+                except (TypeError, ValueError):
+                    return False
+                if idx < 0:
+                    return False
+                mark = dom.mark_state(self.cdp, idx)
+            text = '' if mark is None else str(mark)
+            return (not text.startswith('EXC:')) and ('success' in text or 'danger' in text)
+
+        def settled(rounds, interval=0.5):
+            for _ in range(rounds):
+                if active_index() != before or graded_now():
+                    return True
+                time.sleep(interval)
+            return False
+
+        # ---------- 第一轮：点一次「下一题」，然后确认结果 ----------
+        btn = self._wait_label('下一题', 3000)
+        if btn:
+            self.log('      [submit] 下一题=%d,%d' % (btn['x'], btn['y']))
+            self.pointer.click(btn)
+            next_clicked += 1
+        confirm = self._wait_label('帮我提交', 5000)
+        if confirm:
+            self.log('      [submit] 帮我提交=%d,%d' % (confirm['x'], confirm['y']))
+            self.pointer.click(confirm)
+        if settled(8):
             return True
 
+        # ---------- 第二轮兜底：先试「提交 / 确定」，仍未生效才补点一次 ----------
+        self.log('      [submit] 第一轮没翻页，走兜底提交')
         sub = self._wait_label('提交', 2500)
         if sub:
             self.pointer.click(sub)
@@ -258,8 +329,19 @@ class Exercise:
         if ok:
             self.pointer.click(ok)
             time.sleep(2)
-
-        return str(self.cdp.evaluate(dom.ACTIVE_INDEX)) != before
+        if settled(4):
+            return True
+        if next_clicked < 2:
+            btn = self._wait_label('下一题', 3000)
+            if btn:
+                self.pointer.click(btn)
+                next_clicked += 1
+            confirm = self._wait_label('帮我提交', 5000)
+            if confirm:
+                self.pointer.click(confirm)
+            if settled(6):
+                return True
+        return False
 
     def _active_question_no(self):
         """当前活动题号：优先用 active 元素的 data-order，没有属性时退回 .subject-item 索引 + 1。"""
@@ -520,6 +602,31 @@ class Exercise:
 
     # ---------- main loop ----------
 
+    def _wait_ready(self):
+        """读不到题号/读不到页面时先轮询重试：每 1.5 秒一次、最多 12 次（约 18 秒）。
+
+        页面没加载完（meta 为空/.subject-item 还是 0）和网络/CDP 短暂断连
+        （evaluate 返回空或抛异常）都走这条重试；ResilientCDP 在 evaluate 内部负责重连。
+        等待期间不点按钮、不计 processed、不消耗重试额度。
+        """
+        started = time.time()
+        for attempt in range(WAIT_READY_TRIES):
+            meta = None
+            try:
+                meta = dom.meta(self.cdp)
+            except Exception:
+                meta = None          # evaluate 抛异常也当作没就绪，下一轮再试（重连在 CDP 层）
+            if meta:
+                try:
+                    if int(meta.get('idx', -1)) >= 0:
+                        self.log('      第 %.0f 秒恢复（页面就绪）' % (time.time() - started))
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            time.sleep(WAIT_READY_INTERVAL_MS / 1000.0)
+        self.log('[!] 等待 18 秒仍读不到，返回未完成')
+        return False
+
     def run(self) -> int:
         """答一份作业。返回 RESULT_DONE(0) / RESULT_INCOMPLETE(2) / RESULT_CHALLENGED(3)。
 
@@ -536,6 +643,11 @@ class Exercise:
             pass
         self._load_stats()
 
+        # 先等作业页就绪（v1.9.1 v1.8.7）：真机上题单要几秒才出来，提前读题号会空转，
+        # 白耗一次重试额度（每日上限 3 次）。等待期间不点按钮、不计 processed。
+        if not self._wait_ready():
+            return RESULT_INCOMPLETE
+
         # 入口预检（design §3.3 #1）：进入作业页先读风控；要求核验就立刻返回 3，
         # 不答题、不点击，也不写任何状态文件（状态由 walker 按返回值处理）。
         start_risk = dom.risk(self.cdp)
@@ -548,6 +660,18 @@ class Exercise:
         course = self._resolve_course_name()
         if course:
             self.log('      课程：《%s》' % course)
+
+        # 开局先跳到第一道未判分题（等价 PS 的 Get-FirstGap）：上一轮跳过的题优先找回，
+        # 避免从当前题逐题点「下一题」白耗 processed。跳转失败只记日志，退回现有流程。
+        gap = dom.first_gap(self.cdp)
+        if gap:
+            current = self._active_question_no()
+            if current == gap:
+                self.log('      当前已在第一道未判分题（第 %d 题）' % gap)
+            else:
+                self.log('      开局跳到第一道未判分题：第 %d 题（当前第 %s 题）' % (gap, current))
+                if not self.jump_to(gap):
+                    self.log('      首题跳转失败，从当前题继续')
 
         self.log('=== 开始答题 ===')
         correct = wrong = 0
@@ -573,6 +697,13 @@ class Exercise:
                 break
 
             qno = int(meta['idx']) + 1
+            # 有 data-order 时以题号为准（隐藏副本存在时 idx 会漂移）；没有就沿用索引+1
+            order = meta.get('order') or ''
+            if order:
+                try:
+                    qno = int(order)
+                except (TypeError, ValueError):
+                    pass
             if qno < 1:
                 self.log('[!] 取不到题号，结束')
                 result = RESULT_INCOMPLETE
@@ -590,8 +721,12 @@ class Exercise:
 
             self._restore()
 
-            mark_now = dom.mark_state(self.cdp, qno - 1)
-            if mark_now not in ('none', '?', None):
+            mark_now = dom.mark_state_order(self.cdp, qno)
+            # 已判分只认 success/danger；'EXC: ...' / None / 'none' / '?' 一律继续答（#6）
+            mark_now_text = '' if mark_now is None else str(mark_now)
+            already_graded = (not mark_now_text.startswith('EXC:')
+                              and ('success' in mark_now_text or 'danger' in mark_now_text))
+            if already_graded:
                 self.log('[%d] 已判分，跳过' % qno)
                 self.pointer.click_label(self.cdp, '下一题')
                 time.sleep(0.9)
@@ -599,11 +734,8 @@ class Exercise:
                 if dlg:
                     self.pointer.click(dlg)
                     time.sleep(0.8)
-                processed += 1
-                if processed >= self.max_q:
-                    self.log('      本次已处理 %d 题，到达单次上限，结束（下次会从剩余题继续）' % processed)
-                    result = RESULT_INCOMPLETE
-                    break
+                # 跳过已判分题不消耗 processed 配额（首题跳转后不该被这些题吃掉单次上限）；
+                # 页面卡在同一题的兜底由上面的 same_count 负责。
                 time.sleep(2)
                 continue
 
@@ -634,8 +766,17 @@ class Exercise:
                     self.skipped += 1
                     continue
             elif kind not in (KIND_JUDGE, KIND_SINGLE, KIND_MULTI):
+                # 不支持的题型（简答 / ?）：跳过该题，绝不提交空白答案
                 self.log('[%d] 跳过 %s' % (qno, kind))
+                time.sleep(0.6)
+                self.pointer.click_label(self.cdp, '下一题')
+                time.sleep(0.9)
+                dlg = self._wait_label('先不用了', 1500)
+                if dlg:
+                    self.pointer.click(dlg)
+                    time.sleep(0.8)
                 self.skipped += 1
+                continue
             else:
                 time.sleep(random.uniform(1.8, 4.5))
                 answer = self._ask(qno)
@@ -660,7 +801,7 @@ class Exercise:
                 self.log('      提交未生效，继续下一题')
             time.sleep(2)
 
-            mark = dom.mark_state(self.cdp, qno - 1)
+            mark = dom.mark_state_order(self.cdp, qno)
             if mark is None or ('success' not in mark and 'danger' not in mark):
                 self.log('      这题没有判分结果，补交一次')
                 sub2 = self._wait_label('提交', 2000)
@@ -676,7 +817,7 @@ class Exercise:
                     if ok2:
                         self.pointer.click(ok2)
                         time.sleep(3)
-                mark = dom.mark_state(self.cdp, qno - 1) or ''
+                mark = dom.mark_state_order(self.cdp, qno) or ''
                 self.log('      补交后结果：%s' % mark)
 
             if mark and 'success' in mark:

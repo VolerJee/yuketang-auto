@@ -158,31 +158,86 @@ class CDP:
             pass
 
 
-class Reconnect:
-    """Keeps a CDP session object that can be reopened when the socket dies."""
+class ResilientCDP:
+    """CDP 代理：传输层断线（WSError/OSError/CDPError）时重建会话并重装 hook，重试一次。
 
-    def __init__(self, port, url_like=''):
+    Walker / Exercise 只拿到这一个对象，所有 evaluate/navigate/screenshot/
+    鼠标键盘调用都走 _call；断线时不需要每个调用点各写一遍 try/except。
+    """
+
+    def __init__(self, port=9340, url_like='', hook=None, timeout=30.0):
         self.port = port
         self.url_like = url_like
+        self.hook = hook
+        self.timeout = timeout
         self.session = None
+        self.reconnects = 0
+
+    def _new_session(self):
+        session = CDP(self.port, self.url_like, timeout=self.timeout)
+        try:
+            session.enable()
+        except Exception:
+            pass
+        if self.hook:
+            try:
+                session.add_init_script(self.hook)
+            except Exception:
+                pass
+        return session
 
     def get(self):
         if self.session is None:
-            self.session = CDP(self.port, self.url_like)
-            self.session.enable()
+            self.session = self._new_session()
         return self.session
 
-    def reopen(self):
-        self.close()
-        return self.get()
+    def _call(self, method, *args, **kwargs):
+        try:
+            return getattr(self.get(), method)(*args, **kwargs)
+        except (WSError, OSError, CDPError):
+            # 断线：关掉旧连接、重建、重装 hook，再试一次（只重试一次，避免死循环）
+            self.close()
+            self.reconnects += 1
+            return getattr(self.get(), method)(*args, **kwargs)
+
+    # ---------- proxy surface (与 CDP 同名) ----------
+    def evaluate(self, expr):
+        return self._call('evaluate', expr)
+
+    def navigate(self, url, wait_ms=4000):
+        return self._call('navigate', url, wait_ms)
+
+    def screenshot(self, clip=None):
+        return self._call('screenshot', clip)
+
+    def save_screenshot(self, path, clip=None):
+        return self._call('save_screenshot', path, clip)
+
+    def send(self, method, params=None):
+        return self._call('send', method, params)
+
+    def add_init_script(self, source):
+        return self._call('add_init_script', source)
+
+    def enable(self):
+        return self._call('enable')
+
+    def mouse_move(self, x, y):
+        return self._call('mouse_move', x, y)
+
+    def mouse_press(self, x, y):
+        return self._call('mouse_press', x, y)
+
+    def mouse_release(self, x, y):
+        return self._call('mouse_release', x, y)
+
+    def key_space(self, down=True):
+        return self._call('key_space', down)
 
     def close(self):
         if self.session is not None:
-            self.session.close()
+            try:
+                self.session.close()
+            except Exception:
+                pass
             self.session = None
-
-    def evaluate(self, expr):
-        try:
-            return self.get().evaluate(expr)
-        except (WSError, OSError, CDPError):
-            return self.reopen().evaluate(expr)

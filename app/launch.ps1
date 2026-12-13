@@ -9,6 +9,19 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}
 
+# 出错时不要 Read-Host：隐藏模式（hidden-run.ps1）下没人能按回车，会永久挂住。
+# 写一行日志（hidden-run 会把输出重定向到 logs\run-all.log），并弹一个可见窗口告知原因。
+function Stop-WithNotice([string]$Message) {
+  Write-Host "  $Message"
+  Write-Host "  （5 秒后自动退出；日志见 logs\run-all.log）"
+  try {
+    $safe = $Message.Replace("'", "''")
+    Start-Process powershell -ArgumentList @('-NoProfile', '-NoExit', '-Command', "Write-Host '$safe' -ForegroundColor Red") -WindowStyle Normal -ErrorAction SilentlyContinue | Out-Null
+  } catch { }
+  Start-Sleep -Seconds 5
+  exit 1
+}
+
 function Find-Browser([string]$Prefer = '') {
   $list = @(
     @{ Name = 'Chrome'; Path = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" },
@@ -68,9 +81,7 @@ if (Test-Path $browserFile) { try { $prefer = (Get-Content $browserFile -Raw -En
 
 $browser = Find-Browser $prefer
 if (-not $browser) {
-  Write-Host "没有找到可用的浏览器，请安装 Edge 或 Chrome"
-  Read-Host "按回车退出"
-  exit 1
+  Stop-WithNotice "没有找到可用的浏览器，请先安装 Edge 或 Chrome，再双击一键启动"
 }
 if (-not $prefer) {
   try { [IO.File]::WriteAllText($browserFile, $browser.Name, (New-Object Text.UTF8Encoding($false))) } catch { }
@@ -123,9 +134,7 @@ if (Test-Path $notice) {
 $py = Resolve-Python $Root
 if (-not $py) { $py = Install-Python $Root }
 if (-not $py -or -not (Test-Path $py)) {
-  Write-Host "      Python 运行时不可用，无法继续"
-  Read-Host "按回车退出"
-  exit 1
+  Stop-WithNotice "Python 运行时不可用（没找到 runtime\python\python.exe，下载便携版也失败），无法继续"
 }
 $env:PYTHONIOENCODING = 'utf-8'
 $Cli = Join-Path $Root 'core\cli.py'
@@ -136,9 +145,13 @@ $browserPid = 0
 if (Test-Cdp) {
   Write-Host "      浏览器已经在运行，直接用"
 } else {
-  # 上一次崩溃可能留下占着 profile 的 chrome，先清掉
-  Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine.Contains($ProfileDir) } |
+  # 上一次崩溃可能留下占着 profile 的浏览器 / 还在跑的 python 作业进程，先清掉
+  Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+      if (-not $_.CommandLine) { return $false }
+      if ($_.Name -eq 'python.exe') { return ($_.CommandLine -match 'core[\\/]cli\.py') }
+      return $_.CommandLine.Contains($ProfileDir)
+    } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Milliseconds 1200
 
@@ -149,8 +162,10 @@ if (Test-Cdp) {
       Start-Sleep -Seconds 2
     }
     try {
-      $proc = Start-Process -FilePath $browser.Path -ArgumentList @(
-        "--user-data-dir=$ProfileDir",
+      # 关键：PowerShell 的 Start-Process 在这条隐藏链里会让 Chrome 崩溃（Crashpad 里能看到 dump），
+      # 改用 .NET 的 ProcessStartInfo 直接起进程，实测可以稳定拉起。
+      $argStr = @(
+        "--user-data-dir=`"$ProfileDir`"",
         "--remote-debugging-port=$Port",
         "--mute-audio",
         "--window-size=1280,800",
@@ -160,7 +175,13 @@ if (Test-Cdp) {
         "--autoplay-policy=no-user-gesture-required",
         "--no-first-run", "--no-default-browser-check",
         "https://www.yuketang.cn/v2/web/index"
-      ) -PassThru -ErrorAction Stop
+      ) -join ' '
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $browser.Path
+      $psi.Arguments = $argStr
+      $psi.UseShellExecute = $false
+      $psi.WorkingDirectory = $Root
+      $proc = [System.Diagnostics.Process]::Start($psi)
       if ($proc) { $browserPid = $proc.Id }
     } catch {
       Write-Host ("      启动失败：{0}" -f $_.Exception.Message)
@@ -206,9 +227,7 @@ Write-Host "      最长等 15 分钟…"
 $waitArgs = @('-X', 'utf8', $Cli, 'wait-login', '--port', "$Port", '--timeout', '900')
 & $py @waitArgs
 if ($LASTEXITCODE -ne 0) {
-  Write-Host "      等太久了，先退出。登录好之后再双击一次 一键启动.exe"
-  Read-Host "按回车退出"
-  exit 1
+  Stop-WithNotice "等太久了，先退出。登录好之后再双击一次 一键启动.exe"
 }
 Write-Host "      登录成功"
 

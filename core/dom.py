@@ -8,6 +8,18 @@ document.
 
 import json
 
+
+def _load_json(raw, default=None, min_len=0):
+    """安全解析 CDP 返回串（#6）：'EXC: ...' / 空 / 过短 / 非法 JSON → default。"""
+    if not raw or not isinstance(raw, str):
+        return default
+    if raw.startswith('EXC:') or len(raw) < min_len:
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
 # ---------------------------------------------------------------- injection
 
 HOOK = r"""
@@ -368,7 +380,11 @@ ACTIVE_INDEX = r"""
 (function(){
   var f = document.querySelector('iframe');
   if (!f || !f.contentDocument) return '-1';
-  var it = [].slice.call(f.contentDocument.querySelectorAll('.subject-item'));
+  // 只算可见项（width/height>0）：左栏有隐藏重复项，按全部节点取索引会漂移；
+  // 与 rect()/_RECT_TMPL 的尺寸过滤口径一致，META._MARK_TMPL 也用同一份列表。
+  var it = [].slice.call(f.contentDocument.querySelectorAll('.subject-item')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  });
   for (var k = 0; k < it.length; k++) {
     if (it[k].classList.contains('active')) return String(k);
   }
@@ -392,9 +408,33 @@ _MARK_TMPL = r"""
 (function(){
   var f = document.querySelector('iframe');
   if (!f || !f.contentDocument) return '?';
-  var it = f.contentDocument.querySelectorAll('.subject-item')[__IDX__];
+  // 只取可见项：索引与 META/ACTIVE_INDEX/rect 的可见列表保持一致
+  var it = [].slice.call(f.contentDocument.querySelectorAll('.subject-item')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  })[__IDX__];
   if (!it) return '?';
   var s = it.querySelector('.icon-status');
+  return s ? s.className : 'none';
+})()
+"""
+
+# 按 data-order（题号）读判分状态：隐藏副本存在时索引会漂移，题号才是稳定的；
+# 找不到 data-order 时回退到「可见列表的第 N 个」（1-based）。
+_MARK_BY_ORDER_TMPL = r"""
+(function(){
+  var f = document.querySelector('iframe');
+  if (!f || !f.contentDocument) return '?';
+  var d = f.contentDocument;
+  var arr = [].slice.call(d.querySelectorAll('.subject-item')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  });
+  var want = '__ORDER__', el = null;
+  for (var i = 0; i < arr.length; i++) {
+    if (arr[i].getAttribute('data-order') === want) { el = arr[i]; break; }
+  }
+  if (!el) el = arr[parseInt(want, 10) - 1];
+  if (!el) return '?';
+  var s = el.querySelector('.icon-status');
   return s ? s.className : 'none';
 })()
 """
@@ -434,10 +474,19 @@ META = r"""
   var bs = [].slice.call(d.querySelectorAll('.el-checkbox')).filter(function(e){
     var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
   });
-  var it = [].slice.call(d.querySelectorAll('.subject-item'));
-  var active = -1;
-  for (var k = 0; k < it.length; k++) { if (it[k].classList.contains('active')) { active = k; break; } }
-  return JSON.stringify({idx: active, kind: qm ? qm[1] : '?', n: rs.length, nb: bs.length});
+  var it = [].slice.call(d.querySelectorAll('.subject-item')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  });
+  var active = -1, activeOrder = '';
+  for (var k = 0; k < it.length; k++) {
+    if (it[k].classList.contains('active')) {
+      active = k;
+      activeOrder = it[k].getAttribute('data-order') || '';
+      break;
+    }
+  }
+  // order 是题目自己的编号（data-order）：隐藏副本存在时 idx 会漂移，优先用 order
+  return JSON.stringify({idx: active, order: activeOrder, kind: qm ? qm[1] : '?', n: rs.length, nb: bs.length});
 })()
 """
 
@@ -458,8 +507,49 @@ LEFT_QUESTIONS = r"""
   var f = document.querySelector('iframe');
   if (!f || !f.contentDocument) return '0';
   var d = f.contentDocument;
-  var it = [].slice.call(d.querySelectorAll('.subject-item'));
+  // 只算可见项；有 data-order 时跳过没有 data-order 的幻影项（真机上第 6 个元素
+  // data-order=null、无标记，会被算成「未判分」）。整页无 data-order 时回退可见项口径。
+  var all = [].slice.call(d.querySelectorAll('.subject-item')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  });
+  var hasOrder = false;
+  for (var k = 0; k < all.length; k++) {
+    if (all[k].getAttribute('data-order')) { hasOrder = true; break; }
+  }
+  var it = all;
+  if (hasOrder) {
+    it = all.filter(function(e){ return !!e.getAttribute('data-order'); });
+  }
   return String(it.filter(function(e){ return !e.querySelector('.icon-status'); }).length);
+})()
+"""
+
+# 第一道未判分题（可见项，按页面顺序）：data-order 优先，没有就用可见序号（1-based）。
+# 与 _MARK_BY_ORDER_TMPL / META.order 同一套「题号 → 元素」口径；有 data-order 时
+# 跳过没有 data-order 的幻影项（否则会把它当「未判分题」去跳转）。
+FIRST_GAP = r"""
+(function(){
+  var f = document.querySelector('iframe');
+  if (!f || !f.contentDocument) return '';
+  var d = f.contentDocument;
+  var all = [].slice.call(d.querySelectorAll('.subject-item')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0;
+  });
+  var hasOrder = false;
+  for (var k = 0; k < all.length; k++) {
+    if (all[k].getAttribute('data-order')) { hasOrder = true; break; }
+  }
+  var arr = all;
+  if (hasOrder) {
+    arr = all.filter(function(e){ return !!e.getAttribute('data-order'); });
+  }
+  for (var i = 0; i < arr.length; i++) {
+    if (!arr[i].querySelector('.icon-status')) {
+      var o = arr[i].getAttribute('data-order');
+      return o || String(i + 1);
+    }
+  }
+  return '';
 })()
 """
 
@@ -504,10 +594,7 @@ def rect(cdp, selector, index=0, block=RECT_BLOCK_DEFAULT):
     raw = cdp.evaluate(src)
     if not raw:
         return None
-    try:
-        return json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+    return _load_json(raw, None)
 
 
 def label_rect(cdp, label):
@@ -522,10 +609,7 @@ def label_rect(cdp, label):
     raw = cdp.evaluate(src)
     if not raw:
         return None
-    try:
-        return json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+    return _load_json(raw, None)
 
 
 def order_rect(cdp, order):
@@ -542,10 +626,7 @@ def order_rect(cdp, order):
     raw = cdp.evaluate(src)
     if not raw:
         return None
-    try:
-        return json.loads(raw)
-    except (TypeError, ValueError):
-        return None
+    return _load_json(raw, None)
 
 
 def active_order(cdp):
@@ -565,40 +646,79 @@ def focus_option(cdp, selector, index):
 
 
 def mark_state(cdp, index):
-    return cdp.evaluate(_MARK_TMPL.replace('__IDX__', str(index)))
+    """当前题的判分状态；读不到 / 'EXC: ...' 一律归一化为 '?'（#6）。"""
+    try:
+        raw = cdp.evaluate(_MARK_TMPL.replace('__IDX__', str(index)))
+    except Exception:
+        return '?'
+    return _mark_text(raw)
+
+
+def mark_state_order(cdp, order):
+    """按题号（data-order）读判分状态；没有 data-order 时回退可见列表索引。"""
+    try:
+        raw = cdp.evaluate(_MARK_BY_ORDER_TMPL.replace('__ORDER__', str(order)))
+    except Exception:
+        return '?'
+    return _mark_text(raw)
+
+
+def _mark_text(raw):
+    if not raw:
+        return '?'
+    text = raw if isinstance(raw, str) else str(raw)
+    if text.startswith('EXC:'):
+        return '?'
+    return text
+
+
+def first_gap(cdp):
+    """第一道未判分题的题号（data-order 优先，缺失用可见序号 1-based）；没有返回 0。"""
+    try:
+        raw = cdp.evaluate(FIRST_GAP)
+    except Exception:
+        return 0
+    try:
+        return int(raw) if raw else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def risk(cdp):
     raw = cdp.evaluate(RISK)
-    return json.loads(raw) if raw else None
+    return _load_json(raw, None)
 
 
 def meta(cdp):
     raw = cdp.evaluate(META)
-    return json.loads(raw) if raw else None
+    return _load_json(raw, None)
 
 
 def question_text(cdp):
     raw = cdp.evaluate(QUESTION_TEXT)
-    return json.loads(raw) if raw else None
+    return _load_json(raw, None)
 
 
 def units(cdp):
     raw = cdp.evaluate(DUMP_UNITS)
-    return json.loads(raw) if raw and len(raw) > 100 else None
+    return _load_json(raw, None, min_len=101)
 
 
 def homework_units(cdp):
     raw = cdp.evaluate(DUMP_HOMEWORK)
-    return json.loads(raw) if raw and len(raw) > 5 else None
+    return _load_json(raw, None, min_len=6)
 
 
 def courses(cdp):
     raw = cdp.evaluate(PICK_COURSES)
-    if not raw:
+    data = _load_json(raw, None)
+    if not isinstance(data, dict):
         return 0, ''
-    data = json.loads(raw)
-    return int(data.get('n') or 0), data.get('raw') or ''
+    try:
+        n = int(data.get('n') or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return n, data.get('raw') or ''
 
 
 # A leading `/* dom:name */` comment on every snippet keeps the browser output of
@@ -608,10 +728,10 @@ _MARKERS = {
     'DUMP_UNITS': 'units', 'DUMP_HOMEWORK': 'homework', 'RISK': 'risk',
     'ACTIVE_INDEX': 'active', 'QUESTION_TEXT': 'question',
     'META': 'meta', 'IFRAME_RECT': 'iframe',
-    'LEFT_QUESTIONS': 'left', 'DISPLAY_NAME': 'display',
+    'LEFT_QUESTIONS': 'left', 'DISPLAY_NAME': 'display', 'FIRST_GAP': 'gap',
     'IFRAME_SRC': 'src', '_RECT_TMPL': 'rect', '_LABEL_TMPL': 'label',
     '_CHECKED_TMPL': 'checked', '_FOCUS_TMPL': 'focus', '_MARK_TMPL': 'mark',
-    '_ORDER_RECT_TMPL': 'order', 'ACTIVE_ORDER': 'aorder',
+    '_MARK_BY_ORDER_TMPL': 'marko', '_ORDER_RECT_TMPL': 'order', 'ACTIVE_ORDER': 'aorder',
 }
 
 for _name, _tag in _MARKERS.items():

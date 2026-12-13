@@ -183,7 +183,7 @@ def extract_units(cdp, course, paths, log):
 
 class Walker:
     def __init__(self, cdp, cfg, paths, log, restorer=None, homework_enabled=False,
-                 course_name=''):
+                 course_name='', max_q=300):
         self.cdp = cdp
         self.cfg = cfg
         self.paths = paths
@@ -191,6 +191,10 @@ class Walker:
         self.restorer = restorer
         self.homework_enabled = homework_enabled
         self.course_name = (course_name or '').strip()
+        try:
+            self.max_q = max(1, int(max_q))
+        except (TypeError, ValueError):
+            self.max_q = 300
         self.done_path = paths.datafile('ykt_walk_done.json')
         self.done = set(read_json(self.done_path, []) or [])
 
@@ -329,6 +333,7 @@ class Walker:
         返回 'done' | 'incomplete' | 'challenged' | 'blocked-skip' | 'capped-skip'。
         """
         run_attempts = 0
+        min_delay, max_delay = self._homework_delays()
         while True:
             if self._attempts_today(uid) >= RETRY_MAX_ATTEMPTS_PER_DAY:
                 self.log('%s 作业今日已达上限（%d/%d 次），跳过；明天再补齐'
@@ -339,6 +344,7 @@ class Walker:
                 try:
                     code = Exercise(self.cdp, self.cfg, self.paths, self.log,
                                     self.restorer, max_q=max_q,
+                                    min_delay=min_delay, max_delay=max_delay,
                                     course_name=course_name).run()
                 except Exception as exc:
                     code = 'error'
@@ -381,10 +387,24 @@ class Walker:
         if self.restorer:
             self.restorer.restore()
 
+    def _homework_delays(self):
+        """作业题间延时：config.homework.minDelay/maxDelay（缺省 30/110，与 PS 一致）。"""
+        try:
+            lo = int(getattr(self.cfg, 'homework_min_delay', 30) or 30)
+            hi = int(getattr(self.cfg, 'homework_max_delay', 110) or 110)
+        except (TypeError, ValueError):
+            lo, hi = 30, 110
+        if lo < 0 or hi < lo:
+            lo, hi = 30, 110
+        return lo, hi
+
     def _alive(self, port):
         return alive(port)
 
     def run(self, units, classroom, port):
+        # 兼容 extract_units/dom.units 的结构：{counts,total,list} → 只取 list
+        if isinstance(units, dict):
+            units = units.get('list') or []
         if not units:
             self.log('课程结构为空')
             return
@@ -416,7 +436,12 @@ class Walker:
                 continue
 
             tag = '[%d/%d]' % (index, len(units))
-            kind = int(unit.get('type') or -1)
+            # type=0 是视频：不能用 `or -1`（0 会被当成缺失），显式判断 None
+            raw_type = unit.get('type')
+            try:
+                kind = int(raw_type) if raw_type is not None else -1
+            except (TypeError, ValueError):
+                kind = -1
             try:
                 if kind == TYPE_ARTICLE:
                     self._article(tag, unit, classroom)
@@ -488,7 +513,12 @@ class Walker:
             left = max(0, (duration - current) // 2)
             set_status(self.paths, '正在看视频：%s　2 倍速　还剩 %d 分 %02d 秒' % (
                 unit.get('name'), left // 60, left % 60))
-            if state.get('e') or current >= int(state.get('d') or 0) - 1:
+            if state.get('e'):
+                ok = True
+                break
+            # d=0（时长没读出来）时 current >= -1 恒真 → 会误判完成；要求 d>0 才比
+            total = int(state.get('d') or 0)
+            if total > 0 and current >= total - 1:
                 ok = True
                 break
             self.cdp.evaluate(dom.CTRL)
@@ -558,7 +588,7 @@ class Walker:
                     return True
             return False
 
-        self._run_homework_attempts(tag, uid, open_page, self.course_name, 60,
+        self._run_homework_attempts(tag, uid, open_page, self.course_name, self.max_q,
                                     on_done=lambda: self._save_done(uid))
 
 
@@ -572,7 +602,7 @@ def homework_units(cdp, course, paths, log):
     return dom.homework_units(cdp)
 
 
-def run_homework(cdp, cfg, paths, log, restorer, courses, max_q=60, only_cid=''):
+def run_homework(cdp, cfg, paths, log, restorer, courses, max_q=300, only_cid=''):
     total_done = 0
     total_open = 0
     total_skip = 0
@@ -591,7 +621,7 @@ def run_homework(cdp, cfg, paths, log, restorer, courses, max_q=60, only_cid='')
         total_skip += len(units) - len(todo)
         # 同一套状态机/闸门，复用 Walker（design-retry §8.4）
         walker = Walker(cdp, cfg, paths, log, restorer, True,
-                        course_name=course.get('name') or '')
+                        course_name=course.get('name') or '', max_q=max_q)
 
         for unit in todo:
             uid = unit['id']
