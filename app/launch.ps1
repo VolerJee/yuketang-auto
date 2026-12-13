@@ -109,7 +109,7 @@ if (Test-Path $notice) {
   }
   if ($np) {
     $confirmed = $false
-    for ($w = 0; $w -lt 90; $w++) {          # 最多等 45 秒
+    for ($w = 0; $w -lt 16; $w++) {          # 最多等 8 秒
       Start-Sleep -Milliseconds 500
       if ($np.HasExited) {
         if ($np.ExitCode -eq 0) { $confirmed = $true }
@@ -117,7 +117,7 @@ if (Test-Path $notice) {
       }
     }
     if (-not $np.HasExited) {
-      Write-Host "  确认窗口 45 秒内没有响应，自动继续（可在 README 查看使用须知）"
+      Write-Host "  确认窗口 8 秒内没有响应，自动继续（可在 README 查看使用须知）"
       try { Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue } catch { }
     } elseif (-not $confirmed) {
       Write-Host "  已取消，程序退出"

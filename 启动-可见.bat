@@ -1,16 +1,24 @@
 @echo off
-chcp 65001 >nul
-title 雨课堂自动刷课 - 可见模式（排错用）
 cd /d "%~dp0"
-echo.
+title Yuketang Auto - Visible Mode
+
 echo ================================================
-echo   可见模式：下面所有输出都会留在窗口里
-echo   出问题时把整个窗口内容截图发我
+echo   Yuketang Auto Study Tool
+echo   Keep this window open. Progress is in the
+echo   monitor window (Chinese UI).
 echo ================================================
 echo.
+
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0app\launch.ps1"
+set RC=%ERRORLEVEL%
+
 echo.
 echo ================================================
-echo   脚本已结束（退出码 %ERRORLEVEL%）
+if not "%RC%"=="0" (
+  echo   FAILED - exit code %RC%
+  echo   Check logs\ykt_error.log and logs\ykt_all.log
+) else (
+  echo   Finished.
+)
 echo ================================================
 pause
